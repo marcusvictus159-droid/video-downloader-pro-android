@@ -6,18 +6,34 @@ Usa **Capacitor** para la interfaz y la librería nativa **youtubedl-android** (
 ## Qué trae
 - Interfaz con navegación inferior (Nuevo, Descargas, Ajustes), tema automático/claro/oscuro y barras del sistema integradas.
 - Videos MP4 (con tope de calidad) o audio MP3.
-- Cola de descargas con barra de progreso, ETA y botón de cancelar.
-- **Motor auto-actualizable**: se actualiza cada 2 días y, si una descarga falla, se actualiza y reintenta solo.
+- **Listas completas**: al pegar el enlace de una lista (o tocar «Descargar lista» en el navegador de YouTube) se ven sus videos y se elige cuáles bajar. También sirve con canales. Cada video se guarda en cuanto termina: si uno falla, los demás siguen y se puede reintentar.
+- **Carpetas automáticas**: cada lista queda en su carpeta y los videos sueltos se ordenan por sitio, por canal o en la carpeta que elijas.
+- Cola de descargas con barra de progreso, ETA y botones para cancelar, reintentar y reanudar lo que quedó a medias.
+- **Motor auto-actualizable**: se actualiza cada 2 días y, si una descarga falla, se actualiza (como mucho cada 6 horas) y reintenta solo.
 - **Modo tanque**: 50 reintentos si se cae el internet.
-- **Historial** para omitir videos ya descargados.
-- **Filtro anti-mixes** (`--no-playlist`), con opción para permitir listas completas.
+- **Historial** para omitir videos ya descargados. El MP4 y el MP3 de un mismo video cuentan aparte.
+- **Filtro anti-mixes**: de los mixes de YouTube (`list=RD…`), que no tienen fin, solo se baja el video del enlace.
 - Recibe enlaces desde **Compartir** de otras apps (YouTube, Facebook, TikTok…).
 - Guarda en `Descargas/VideoDownloaderPro` sin pedir permisos (Android 10+).
+
+## Cómo se ordenan los archivos
+```
+Descargas/VideoDownloaderPro/
+  Videos/
+    YouTube/                      video suelto (por sitio)
+    Curso de rescate/             lista de reproducción
+      01 - Nudos.mp4
+      02 - Anclajes.mp4
+    Medicina/                     carpeta elegida a mano
+      Curso de ECG/               lista bajada con esa carpeta elegida
+  Audio/                          lo mismo, para los MP3
+```
+En **Ajustes → Carpetas** se cambia el orden de los videos sueltos y se quita la numeración de las listas. En los canales no se numera, porque el número cambiaría con cada video nuevo.
 
 ## Compilar el APK desde el celular (sin PC)
 1. Crea un repositorio nuevo en GitHub y sube **todo el contenido de esta carpeta** (incluida `.github/`).
 2. Ve a **Actions → Compilar APK → Run workflow** (también corre solo en cada push a `main`).
-3. Cuando termine (unos 8–12 min), abre **Releases** y descarga `VideoDownloaderPro.apk`.
+3. Cuando termine (unos 5 min), abre **Releases** y descarga `VideoDownloaderPro.apk`. Lo que se compila desde otra rama se publica como versión de prueba (*pre-release*).
 4. Instálalo (permite «instalar apps de origen desconocido»).
 
 El APK es *debug*: se instala directo, pero no sirve para Play Store (que además no admite este tipo de apps).

@@ -5,6 +5,7 @@ import android.content.ActivityNotFoundException
 import android.content.ContentUris
 import android.content.ClipData
 import android.content.ContentValues
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -27,12 +28,14 @@ import androidx.core.content.ContextCompat
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
+import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.lang.reflect.InvocationTargetException
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -56,6 +59,9 @@ class YtDlpPlugin : Plugin() {
         @Volatile var progress: Float = 0f
         @Volatile var eta: Long = 0L
         @Volatile var lastLine: String = ""
+
+        /** La descarga ya terminó, bien o mal. */
+        @Volatile var over: Boolean = false
         val logs: MutableList<String> = Collections.synchronizedList(ArrayList<String>())
 
         fun log(s: String) {
@@ -73,14 +79,64 @@ class YtDlpPlugin : Plugin() {
         }
     }
 
-    private val executor = Executors.newCachedThreadPool()
-    private val active = AtomicInteger(0)
-    private val states = ConcurrentHashMap<String, DlState>()
-    private val cancelled: MutableSet<String> = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
+    /** Lo que se pide para cada video. */
+    private class Job(
+        val id: String,
+        val url: String,
+        val format: String,
+        val maxHeight: Int,
+        /** Posición dentro de la lista, para los videos que no tienen enlace propio (0 = no aplica). */
+        val pick: Int,
+        /** Carpeta de destino dentro de Descargas/VideoDownloaderPro. */
+        val folder: String,
+        /** Agrega una subcarpeta con el nombre del canal o autor. */
+        val byChannel: Boolean,
+        /** Texto antes del título, por ejemplo «03 - ». */
+        val prefix: String,
+        /** Pausa previa en milisegundos, para no saturar al sitio en listas largas. */
+        val wait: Int,
+        val noteTitle: String,
+        val noteText: String,
+        /** Tramo de la barra de la notificación que le toca a este video (en una lista, una parte del total). */
+        val noteFrom: Double,
+        val noteSpan: Double
+    )
+
+    /**
+     * Estado de las descargas. Vive fuera de la pantalla: si se cierra la app, la descarga en
+     * curso sigue y al volver a abrirla se puede retomar.
+     */
+    private object Jobs {
+        val executor: ExecutorService = Executors.newCachedThreadPool()
+        val active = AtomicInteger(0)
+        val states = ConcurrentHashMap<String, DlState>()
+        val cancelled: MutableSet<String> = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
+
+        /** Hay más videos en espera: el servicio no se detiene entre uno y otro. */
+        @Volatile var queueHeld = false
+
+        /** Última actualización del motor causada por una falla. */
+        @Volatile var lastAutoUpdate = 0L
+    }
+
     private val initLock = Any()
 
     @Volatile
     private var initialized = false
+
+    /** La pantalla se cerró: ya no hay a quién entregarle los resultados. */
+    @Volatile
+    private var closed = false
+
+    private val app: Context
+        get() = context.applicationContext
+
+    override fun handleOnDestroy() {
+        closed = true
+        Jobs.queueHeld = false
+        stopIfIdle()
+        super.handleOnDestroy()
+    }
 
     // ------------------------------------------------------------------ motor
 
@@ -97,7 +153,7 @@ class YtDlpPlugin : Plugin() {
 
     @PluginMethod
     fun prepare(call: PluginCall) {
-        executor.execute {
+        Jobs.executor.execute {
             try {
                 ensureReady()
                 call.resolve(JSObject().put("ready", true))
@@ -109,7 +165,7 @@ class YtDlpPlugin : Plugin() {
 
     @PluginMethod
     fun updateEngine(call: PluginCall) {
-        executor.execute {
+        Jobs.executor.execute {
             try {
                 ensureReady()
                 call.resolve(JSObject().put("status", doUpdate()))
@@ -180,7 +236,122 @@ class YtDlpPlugin : Plugin() {
         return null
     }
 
+    // ---------------------------------------------------------------- listas
+
+    /** Lee los videos de una lista sin descargarlos. Si el enlace es de un solo video, «list» es falso. */
+    @PluginMethod
+    fun listInfo(call: PluginCall) {
+        val url = call.getString("url")
+        if (url.isNullOrBlank()) {
+            call.reject("Falta el enlace")
+            return
+        }
+        val id = call.getString("id") ?: ("list_" + System.nanoTime())
+        Jobs.cancelled.remove(id)
+        Jobs.executor.execute {
+            try {
+                ensureReady()
+                val json = retrying(id, {}) { readList(url, id) }
+                call.resolve(compactList(JSONObject(json)))
+            } catch (e: Exception) {
+                if (Jobs.cancelled.contains(id)) call.resolve(JSObject().put("cancelled", true))
+                else call.reject(shortMsg(e))
+            } finally {
+                Jobs.cancelled.remove(id)
+            }
+        }
+    }
+
+    private fun readList(url: String, id: String): String {
+        val r = YoutubeDLRequest(url)
+        r.addOption("--dump-single-json")
+        r.addOption("--flat-playlist")
+        r.addOption("--yes-playlist")
+        r.addOption("--playlist-end", LIST_MAX.toString())
+        r.addOption("--no-warnings")
+        r.addOption("--socket-timeout", "30")
+        val out = YoutubeDL.getInstance().execute(r, id) { _, _, _ -> }.out
+        return out.lineSequence().firstOrNull { it.startsWith("{") }
+            ?: throw IOException("No se pudo leer la lista")
+    }
+
+    /** Se queda solo con lo que la interfaz necesita; yt-dlp entrega varios megas en listas largas. */
+    private fun compactList(o: JSONObject): JSObject {
+        val raw = o.optJSONArray("entries")
+            ?: return JSObject().put("list", false).put("title", text(o, "title"))
+        val entries = JSArray()
+        for (i in 0 until raw.length()) {
+            val e = raw.optJSONObject(i) ?: continue
+            // Solo las entradas «url» apuntan a la página del video; en las demás es un enlace directo que caduca.
+            val link = text(e, "url")
+            val own = text(e, "_type").startsWith("url") && link.startsWith("http")
+            val title = text(e, "title")
+            val live = text(e, "live_status")
+            val block = when {
+                title == "[Private video]" -> "private"
+                title == "[Deleted video]" -> "deleted"
+                text(e, "availability").let { it == "subscriber_only" || it == "premium_only" } -> "members"
+                live == "is_upcoming" -> "upcoming"
+                live == "is_live" -> "live"
+                else -> ""
+            }
+            entries.put(
+                JSObject()
+                    .put("n", i + 1)
+                    .put("id", text(e, "id"))
+                    .put("url", if (own) link else "")
+                    .put("title", title)
+                    .put("duration", e.optLong("duration", 0L))
+                    .put("block", block)
+            )
+        }
+        return JSObject()
+            .put("list", true)
+            .put("title", text(o, "title"))
+            .put("by", text(o, "channel").ifBlank { text(o, "uploader") })
+            .put("entries", entries)
+            .put("cut", raw.length() >= LIST_MAX)
+    }
+
+    /** Texto de un campo JSON; vacío si falta o es null (optString devolvería la palabra «null»). */
+    private fun text(o: JSONObject, key: String): String = if (o.isNull(key)) "" else o.optString(key)
+
     // -------------------------------------------------------------- descargas
+
+    /** Mantiene vivo el servicio mientras haya videos en espera, y avisa cuando la cola termina. */
+    @PluginMethod
+    fun setQueueActive(call: PluginCall) {
+        if (call.getBoolean("active") == true) {
+            Jobs.queueHeld = true
+            DownloadService.start(app)
+        } else {
+            Jobs.queueHeld = false
+            stopIfIdle()
+            val title = call.getString("doneTitle") ?: ""
+            if (title.isNotBlank()) DownloadService.finished(app, title, call.getString("doneText") ?: "")
+        }
+        call.resolve()
+    }
+
+    private fun stopIfIdle() {
+        if (Jobs.active.get() <= 0 && !Jobs.queueHeld) DownloadService.stop(app)
+    }
+
+    /** Al abrir la app: qué descargas siguen en curso y cuáles terminaron mientras estaba cerrada. */
+    @PluginMethod
+    fun recover(call: PluginCall) {
+        val prefs = app.getSharedPreferences(RECOVER, Context.MODE_PRIVATE)
+        val done = JSObject()
+        for ((id, value) in prefs.all) {
+            try {
+                done.put(id, JSObject(value as String))
+            } catch (e: Exception) { /* registro dañado: se ignora */ }
+        }
+        prefs.edit().clear().apply()
+        val running = JSArray()
+        for ((id, st) in Jobs.states) if (!st.over) running.put(id)
+        call.resolve(JSObject().put("done", done).put("running", running))
+    }
 
     @PluginMethod
     fun download(call: PluginCall) {
@@ -189,62 +360,57 @@ class YtDlpPlugin : Plugin() {
             call.reject("Falta el enlace")
             return
         }
-        val id = call.getString("id") ?: System.currentTimeMillis().toString()
-        val format = call.getString("format") ?: "mp4"
-        val maxHeight = call.getInt("maxHeight") ?: 0
-        val playlist = call.getBoolean("playlist") == true
+        val job = Job(
+            id = call.getString("id") ?: System.currentTimeMillis().toString(),
+            url = url,
+            format = call.getString("format") ?: "mp4",
+            maxHeight = call.getInt("maxHeight") ?: 0,
+            pick = call.getInt("pick") ?: 0,
+            folder = call.getString("folder") ?: "",
+            byChannel = call.getBoolean("byChannel") == true,
+            prefix = call.getString("prefix") ?: "",
+            wait = call.getInt("wait") ?: 0,
+            noteTitle = call.getString("noteTitle") ?: "",
+            noteText = call.getString("noteText") ?: "",
+            noteFrom = call.getDouble("noteFrom") ?: 0.0,
+            noteSpan = call.getDouble("noteSpan") ?: 100.0
+        )
 
+        // La interfaz ya recibió lo de las anteriores.
+        Jobs.states.values.removeAll { it.over }
         val state = DlState()
-        states[id] = state
-        cancelled.remove(id)
+        Jobs.states[job.id] = state
+        Jobs.cancelled.remove(job.id)
 
-        if (active.getAndIncrement() == 0) {
-            DownloadService.start(context, "Descargando en segundo plano")
-        }
-        executor.execute {
+        Jobs.active.incrementAndGet()
+        DownloadService.start(app)
+        DownloadService.update(app, job.noteTitle, job.noteText, -1)
+        Jobs.executor.execute {
             try {
-                runDownload(call, id, url, format, maxHeight, playlist, state)
+                runDownload(call, job, state)
             } finally {
-                if (active.decrementAndGet() <= 0) {
-                    active.set(0)
-                    DownloadService.stop(context)
-                }
+                state.over = true
+                Jobs.active.decrementAndGet()
+                stopIfIdle()
             }
         }
     }
 
-    private fun runDownload(
-        call: PluginCall,
-        id: String,
-        url: String,
-        format: String,
-        maxHeight: Int,
-        playlist: Boolean,
-        state: DlState
-    ) {
-        val base = context.getExternalFilesDir(null) ?: context.cacheDir
-        val tmp = File(base, "tmp/$id")
+    private fun runDownload(call: PluginCall, job: Job, state: DlState) {
+        val base = app.getExternalFilesDir(null) ?: app.cacheDir
+        val tmp = File(base, "tmp/${job.id}")
         try {
             tmp.deleteRecursively()
             tmp.mkdirs()
+            pause(job)
             ensureReady()
 
-            try {
-                runYtDlp(buildRequest(url, tmp, format, maxHeight, playlist), id, state)
-            } catch (e: Exception) {
-                if (cancelled.contains(id)) throw e
-                state.log("⚠️ Falló la descarga: " + shortMsg(e))
-                state.log("🔄 Actualizando el motor y reintentando…")
-                try {
-                    doUpdate()
-                } catch (u: Exception) {
-                    state.log("No se pudo actualizar el motor: " + shortMsg(u))
-                }
+            retrying(job.id, { state.log(it) }) {
                 state.progress = 0f
-                runYtDlp(buildRequest(url, tmp, format, maxHeight, playlist), id, state)
+                runYtDlp(buildRequest(job, tmp), job, state)
             }
 
-            val saved = saveOutputs(tmp, state)
+            val saved = saveOutputs(tmp, job.folder, state)
             if (saved.isEmpty()) throw IOException("No se generó ningún archivo")
             state.progress = 100f
 
@@ -254,36 +420,87 @@ class YtDlpPlugin : Plugin() {
                 files.put(it.getString("path"))
                 items.put(it)
             }
-            call.resolve(JSObject().put("files", files).put("items", items))
+            val result = JSObject().put("files", files).put("items", items)
+            if (closed) {
+                app.getSharedPreferences(RECOVER, Context.MODE_PRIVATE)
+                    .edit().putString(job.id, result.toString()).commit()
+            } else {
+                call.resolve(result)
+            }
         } catch (e: Exception) {
-            if (cancelled.contains(id)) {
+            if (Jobs.cancelled.contains(job.id)) {
                 call.resolve(JSObject().put("cancelled", true))
             } else {
                 call.reject(shortMsg(e))
             }
         } finally {
             tmp.deleteRecursively()
-            cancelled.remove(id)
+            Jobs.cancelled.remove(job.id)
         }
     }
 
-    private fun runYtDlp(request: YoutubeDLRequest, id: String, state: DlState) {
-        YoutubeDL.getInstance().execute(request, id) { progress, eta, line ->
+    private fun pause(job: Job) {
+        val end = System.currentTimeMillis() + job.wait
+        while (System.currentTimeMillis() < end) {
+            if (Jobs.cancelled.contains(job.id)) throw IOException("Cancelada")
+            Thread.sleep(200)
+        }
+    }
+
+    /**
+     * Ejecuta yt-dlp y, si falla, lo intenta una vez más. Antes actualiza el motor, pero no en cada
+     * video: en una lista larga serían decenas de actualizaciones seguidas.
+     */
+    private fun <T> retrying(id: String, log: (String) -> Unit, run: () -> T): T {
+        try {
+            return run()
+        } catch (e: Exception) {
+            val msg = shortMsg(e)
+            if (Jobs.cancelled.contains(id) || FINAL_ERROR.containsMatchIn(msg)) throw e
+            log("⚠️ Falló: $msg")
+            if (System.currentTimeMillis() - Jobs.lastAutoUpdate > AUTO_UPDATE_GAP) {
+                log("🔄 Actualizando el motor y reintentando…")
+                try {
+                    doUpdate()
+                    Jobs.lastAutoUpdate = System.currentTimeMillis()
+                } catch (u: Exception) {
+                    log("No se pudo actualizar el motor: " + shortMsg(u))
+                }
+            } else {
+                log("🔄 Reintentando…")
+            }
+            if (Jobs.cancelled.contains(id)) throw e
+            return run()
+        }
+    }
+
+    private fun runYtDlp(request: YoutubeDLRequest, job: Job, state: DlState) {
+        var shown = 0L
+        var peak = 0f // el audio se baja después del video y su avance vuelve a empezar de cero
+        YoutubeDL.getInstance().execute(request, job.id) { progress, eta, line ->
             state.onLine(progress, eta, line)
+            peak = maxOf(peak, state.progress)
+            val now = System.currentTimeMillis()
+            if (now - shown > 1500) {
+                shown = now
+                val total = job.noteFrom + job.noteSpan * peak / 100
+                DownloadService.update(app, job.noteTitle, job.noteText, total.toInt())
+            }
         }
     }
 
-    private fun buildRequest(
-        url: String,
-        dir: File,
-        format: String,
-        maxHeight: Int,
-        playlist: Boolean
-    ): YoutubeDLRequest {
-        val r = YoutubeDLRequest(url)
-        // Filtro anti-mixes: con --no-playlist solo baja el video del enlace.
-        r.addOption(if (playlist) "--yes-playlist" else "--no-playlist")
-        r.addOption("-o", File(dir, "%(title).120B.%(ext)s").absolutePath)
+    private fun buildRequest(job: Job, dir: File): YoutubeDLRequest {
+        val r = YoutubeDLRequest(job.url)
+        if (job.pick > 0) {
+            r.addOption("--yes-playlist")
+            r.addOption("--playlist-items", job.pick.toString())
+        } else {
+            // Filtro anti-mixes: solo baja el video del enlace.
+            r.addOption("--no-playlist")
+        }
+        val channel = if (job.byChannel) "%(channel,uploader,creator|Otros)s/" else ""
+        val prefix = job.prefix.replace("%", "%%").replace("/", "")
+        r.addOption("-o", dir.absolutePath + "/" + channel + prefix + "%(title).120B.%(ext)s")
         r.addOption("--newline")
         r.addOption("--no-mtime")
         // Modo tanque: muchos reintentos si el internet parpadea.
@@ -292,13 +509,13 @@ class YtDlpPlugin : Plugin() {
         r.addOption("--socket-timeout", "30")
         r.addOption("--concurrent-fragments", "4")
 
-        if (format == "mp3") {
+        if (job.format == "mp3") {
             r.addOption("-f", "bestaudio/best")
             r.addOption("-x")
             r.addOption("--audio-format", "mp3")
             r.addOption("--audio-quality", "0")
         } else {
-            val h = if (maxHeight > 0) "[height<=$maxHeight]" else ""
+            val h = if (job.maxHeight > 0) "[height<=${job.maxHeight}]" else ""
             r.addOption("-f", "bv*$h[vcodec^=avc1]+ba[ext=m4a]/b$h[ext=mp4]/bv*$h+ba/b$h/b")
             r.addOption("--merge-output-format", "mp4")
         }
@@ -310,8 +527,9 @@ class YtDlpPlugin : Plugin() {
         val id = call.getString("id") ?: ""
         val since = call.getInt("since") ?: 0
         val out = JSObject()
-        val s = states[id]
+        val s = Jobs.states[id]
         if (s == null) {
+            out.put("over", true)
             out.put("progress", 0)
             out.put("eta", 0)
             out.put("line", "")
@@ -326,6 +544,7 @@ class YtDlpPlugin : Plugin() {
             count = s.logs.size
             for (i in since until count) arr.put(s.logs[i])
         }
+        out.put("over", s.over)
         out.put("progress", s.progress.toDouble())
         out.put("eta", s.eta)
         out.put("line", s.lastLine)
@@ -341,7 +560,7 @@ class YtDlpPlugin : Plugin() {
             call.reject("Falta el id")
             return
         }
-        cancelled.add(id)
+        Jobs.cancelled.add(id)
         try {
             YoutubeDL.getInstance().destroyProcessById(id)
         } catch (e: Exception) {
@@ -429,7 +648,7 @@ class YtDlpPlugin : Plugin() {
             call.resolve(JSObject().put("granted", false))
             return
         }
-        executor.execute {
+        Jobs.executor.execute {
             try {
                 val videos = queryMedia(true)
                 val audios = queryMedia(false)
@@ -518,7 +737,7 @@ class YtDlpPlugin : Plugin() {
             call.resolve(JSObject())
             return
         }
-        executor.execute {
+        Jobs.executor.execute {
             try {
                 val bmp = context.contentResolver.loadThumbnail(Uri.parse(uriStr), Size(240, 135), null)
                 val bos = ByteArrayOutputStream()
@@ -630,28 +849,45 @@ class YtDlpPlugin : Plugin() {
 
     private val allowedExt = setOf("mp4", "mkv", "webm", "mov", "mp3", "m4a", "aac", "opus", "ogg", "flac", "wav")
 
-    private fun saveOutputs(dir: File, state: DlState): List<JSObject> {
+    private fun saveOutputs(dir: File, folder: String, state: DlState): List<JSObject> {
         val result = ArrayList<JSObject>()
         val files = dir.walkTopDown()
             .filter { it.isFile && allowedExt.contains(it.extension.lowercase()) }
             .toList()
         for (f in files) {
-            val saved = saveToDownloads(f)
+            // Las subcarpetas que haya creado yt-dlp (por canal) se conservan.
+            val sub = f.parentFile?.relativeTo(dir)?.path ?: ""
+            val saved = saveToDownloads(f, safeFolder("$folder/$sub"))
             state.log("💾 Guardado: " + saved.getString("path"))
             result.add(saved)
         }
         return result
     }
 
-    /** Copia el archivo a Descargas/VideoDownloaderPro usando MediaStore (sin permisos extra, Android 10+). */
-    private fun saveToDownloads(file: File): JSObject {
+    /** Limpia cada tramo de la ruta para que Android lo acepte como nombre de carpeta. */
+    private fun safeFolder(path: String): String =
+        path.split('/')
+            .map { part ->
+                val name = part.replace(Regex("[\\\\:*?\"<>|\\u0000-\\u001f\\u007f]"), " ")
+                    .replace(Regex("\\s+"), " ")
+                    .trim(' ', '.')
+                    .take(80)
+                    .trimEnd(' ', '.')
+                if (name.isNotEmpty() && name.last().isHighSurrogate()) name.dropLast(1) else name
+            }
+            .filter { it.isNotEmpty() }
+            .joinToString("/")
+
+    /** Copia el archivo a Descargas/VideoDownloaderPro/<carpeta> usando MediaStore (sin permisos extra, Android 10+). */
+    private fun saveToDownloads(file: File, folder: String): JSObject {
         val mime = MimeTypeMap.getSingleton()
             .getMimeTypeFromExtension(file.extension.lowercase()) ?: "application/octet-stream"
+        val place = if (folder.isEmpty()) "VideoDownloaderPro" else "VideoDownloaderPro/$folder"
         val resolver = context.contentResolver
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
             put(MediaStore.MediaColumns.MIME_TYPE, mime)
-            put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/VideoDownloaderPro")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/" + place)
             put(MediaStore.MediaColumns.IS_PENDING, 1)
         }
         val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
@@ -666,17 +902,46 @@ class YtDlpPlugin : Plugin() {
             resolver.delete(uri, null, null)
             throw e
         }
+        val name = savedName(uri) ?: file.name
         return JSObject()
             .put("uri", uri.toString())
-            .put("path", "Descargas/VideoDownloaderPro/" + file.name)
-            .put("name", file.name)
+            .put("path", "Descargas/$place/$name")
+            .put("name", name)
             .put("mime", mime)
     }
+
+    /** Nombre con el que quedó: Android agrega «(1)» si ya había un archivo igual. */
+    private fun savedName(uri: Uri): String? =
+        try {
+            context.contentResolver.query(uri, arrayOf(MediaStore.MediaColumns.DISPLAY_NAME), null, null, null)
+                ?.use { if (it.moveToFirst()) it.getString(0) else null }
+        } catch (e: Exception) {
+            null
+        }
 
     private fun shortMsg(e: Throwable): String {
         val m = e.message ?: e.javaClass.simpleName
         val lines = m.lines().map { it.trim() }.filter { it.isNotEmpty() }
         val err = lines.lastOrNull { it.startsWith("ERROR") } ?: lines.lastOrNull() ?: m
         return err.take(300)
+    }
+
+    private companion object {
+        /** Tope de videos que se leen de una lista. */
+        const val LIST_MAX = 2000
+
+        /** Tiempo mínimo entre dos actualizaciones del motor causadas por fallas. */
+        const val AUTO_UPDATE_GAP = 6 * 60 * 60 * 1000L
+
+        /** Resultados que nadie recibió porque la app estaba cerrada. */
+        const val RECOVER = "vdp_recover"
+
+        /** Fallas que no se arreglan reintentando ni actualizando el motor. */
+        val FINAL_ERROR = Regex(
+            "private video|members[- ]only|join this channel|confirm your age|" +
+                "removed by the uploader|account associated with this video|in your country|" +
+                "does not exist|unviewable|unsupported url|not a valid url|no space left",
+            RegexOption.IGNORE_CASE
+        )
     }
 }

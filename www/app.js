@@ -19,6 +19,8 @@
   const state = {
     format: store.get('format', 'mp4'),
     queue: [],
+    groups: {}, // listas en la cola: id → { id, title, open, shown }
+    folder: '', // carpeta elegida a mano; vacía = automática
     running: false,
     ready: false,
     updating: false,
@@ -96,6 +98,97 @@
     } catch (e) { return url; }
   }
 
+  // ------------------------------------------------------ carpetas y listas
+  const SITE_NAMES = [
+    [/(^|\.)(youtube\.com|youtu\.be)$/, 'YouTube'],
+    [/(^|\.)(facebook\.com|fb\.watch|fb\.com)$/, 'Facebook'],
+    [/(^|\.)tiktok\.com$/, 'TikTok'],
+    [/(^|\.)instagram\.com$/, 'Instagram'],
+    [/(^|\.)(x|twitter)\.com$/, 'X'],
+    [/(^|\.)vimeo\.com$/, 'Vimeo'],
+  ];
+
+  // Nombre de carpeta para un sitio: www.dailymotion.com → Dailymotion, tv.unam.mx → Unam.
+  function siteName(url) {
+    let host;
+    try { host = new URL(url).hostname.toLowerCase(); } catch (e) { return 'Otros'; }
+    const known = SITE_NAMES.find((s) => s[0].test(host));
+    if (known) return known[1];
+    const parts = host.split('.');
+    parts.pop();
+    if (parts.length > 1 && /^(com?|org|net|gob|gov|edu|ac)$/.test(parts[parts.length - 1])) parts.pop();
+    const name = parts.pop() || '';
+    return name ? name[0].toUpperCase() + name.slice(1) : 'Otros';
+  }
+
+  // Quita lo que Android no acepta en el nombre de una carpeta.
+  function cleanFolder(name) {
+    const s = String(name || '').replace(/[\\/:*?"<>|\u0000-\u001f]/g, ' ').replace(/\s+/g, ' ');
+    return Array.from(s).slice(0, 60).join('').replace(/^[ .]+|[ .]+$/g, '');
+  }
+
+  const typeFolder = (fmt) => (fmt === 'mp3' ? 'Audio' : 'Videos');
+  const joinPath = (...parts) => parts.filter(Boolean).join('/');
+
+  // Dónde se guarda un video suelto: la carpeta elegida a mano o la automática.
+  function looseFolder(url, fmt) {
+    const type = typeFolder(fmt);
+    if (state.folder) return { folder: joinPath(type, state.folder) };
+    const by = store.get('sortBy', 'site');
+    if (by === 'channel') return { folder: type, byChannel: true };
+    return { folder: by === 'site' ? joinPath(type, siteName(url)) : type };
+  }
+
+  // Reconoce los enlaces de listas. «video» es el video suelto que venía en el mismo enlace.
+  function listOf(raw) {
+    let u;
+    try { u = new URL(raw); } catch (e) { return null; }
+    const host = u.hostname.toLowerCase().replace(/^(www|m|music)\./, '');
+    const path = u.pathname.replace(/\/+$/, '');
+    if (host === 'youtube.com' || host === 'youtu.be') {
+      const id = u.searchParams.get('list');
+      const v = host === 'youtu.be' ? path.slice(1) : (path === '/watch' ? u.searchParams.get('v') : '');
+      // Los mixes (RD…) los arma YouTube y no tienen fin: se toma solo el video.
+      const mix = /^RD(?!CLAK)/.test(id || '');
+      if (id && !(mix && v)) {
+        return {
+          url: 'https://www.youtube.com/playlist?list=' + encodeURIComponent(id),
+          video: v ? 'https://www.youtube.com/watch?v=' + v : '',
+        };
+      }
+      const ch = path.match(/^(\/@[^/]+|\/(?:channel|c|user)\/[^/]+)(\/(?:videos|shorts|streams))?$/);
+      if (ch) return { url: 'https://www.youtube.com' + ch[1] + (ch[2] || '/videos'), video: '', channel: true };
+      return null;
+    }
+    if (host === 'tiktok.com' && /^\/@[^/]+$/.test(path)) return { url: raw, video: '', channel: true };
+    if (/\/(playlists?|sets|albums?|showcase|channels|collections?)\/[^/]+/.test(path)) return { url: raw, video: '' };
+    return null;
+  }
+
+  // yt-dlp explica las fallas en inglés; estas son las que más se repiten.
+  const ERRORS = [
+    [/private video/i, 'Video privado'],
+    [/members[- ]only|join this channel/i, 'Solo para miembros del canal'],
+    [/confirm your age|age-restricted/i, 'El sitio pide confirmar la edad'],
+    [/not a bot/i, 'El sitio pide comprobar que no eres un robot. Espera un rato y reintenta.'],
+    [/rate-limited|HTTP Error 429|too many requests/i, 'Demasiadas descargas seguidas. Espera un rato y reintenta.'],
+    [/in your country/i, 'No está disponible en tu país'],
+    [/playlist does not exist|unviewable/i, 'La lista no existe o es privada'],
+    [/no space left|ENOSPC/i, 'Ya no hay espacio en el teléfono'],
+    [/video unavailable|removed by the uploader|account associated|HTTP Error 4(04|10)/i, 'El video ya no está disponible'],
+    [/HTTP Error 403/i, 'El sitio rechazó la descarga. Reintenta en un rato.'],
+    [/unsupported url/i, 'Ese enlace no es compatible'],
+    [/unable to (download|connect)|urlopen|timed out|resolve|unreachable|no address/i, 'Sin conexión, o el sitio no responde'],
+  ];
+  function friendly(msg) {
+    const hit = ERRORS.find((e) => e[0].test(msg));
+    return hit ? hit[1] : msg;
+  }
+  // Con estas fallas no tiene caso seguir con el resto de la cola.
+  const STOP_ALL = /no space left|ENOSPC|not a bot|rate-limited|HTTP Error 429|too many requests/i;
+  const isOffline = (msg) => /unable to (download|connect)|urlopen|timed out|resolve|unreachable|no address/i.test(msg) &&
+    !/HTTP Error 4\d\d/i.test(msg);
+
   function parseTitle(line) {
     let m = line.match(/Destination:\s*(.+)$/);
     if (!m) m = line.match(/Merging formats into\s+"?(.+?)"?$/);
@@ -166,6 +259,9 @@
   if (AppPlugin && AppPlugin.addListener) {
     AppPlugin.addListener('backButton', () => {
       if (!$('#sheet').hidden) closeSheet();
+      else if (!$('#fSheet').hidden) closeFolders();
+      else if (lv.open) nextList();
+      else if (state.tab === 'lib' && lib.folder) openFolder('');
       else if (state.tab !== 'new') showTab('new');
       else if (AppPlugin.exitApp) AppPlugin.exitApp();
     });
@@ -235,8 +331,9 @@
       renderEngine();
       return;
     }
-    // yt-dlp envejece rápido: se actualiza si pasaron más de 2 días.
-    if (Date.now() - store.get('lastUpdate', 0) > 2 * 24 * 3600 * 1000) await updateEngine(false);
+    await recover();
+    // yt-dlp envejece rápido: se actualiza si pasaron más de 2 días (y nada se está bajando).
+    if (!state.running && Date.now() - store.get('lastUpdate', 0) > 2 * 24 * 3600 * 1000) await updateEngine(false);
     checkShared();
   }
 
@@ -256,12 +353,17 @@
       }
     } catch (e) { /* nada compartido */ }
   }
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) checkShared(); });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) return;
+    checkPending();
+    checkShared();
+  });
 
   // ----------------------------------------------------------- formulario
   function syncField() {
     const ta = $('#urls');
-    const n = extractUrls(ta.value).length;
+    const urls = extractUrls(ta.value);
+    const n = urls.length;
     const hasText = ta.value.trim().length > 0;
     const tool = $('#pasteBtn');
     tool.classList.toggle('has-text', hasText);
@@ -269,6 +371,7 @@
     tool.innerHTML = icon(hasText ? 'close' : 'paste');
     const btn = $('#startBtn');
     if (n === 0) btn.textContent = 'Descargar';
+    else if (n === 1 && asList(urls[0])) btn.textContent = 'Ver los videos de la lista';
     else btn.textContent = 'Descargar ' + n + (n === 1 ? ' enlace' : ' enlaces');
     updateButtons();
   }
@@ -291,27 +394,57 @@
 
   function applyFormat() {
     $$('[data-fmt]').forEach((b) => b.setAttribute('aria-checked', String(b.dataset.fmt === state.format)));
-    $('#qualityRow').hidden = state.format === 'mp3';
+    $$('.only-video').forEach((r) => { r.hidden = state.format === 'mp3'; });
   }
   $$('[data-fmt]').forEach((b) => b.addEventListener('click', () => {
     state.format = b.dataset.fmt;
     store.set('format', state.format);
     applyFormat();
+    lvFormatChanged();
   }));
 
+  // La calidad se elige en Nuevo o al ver una lista: es el mismo ajuste en los dos lugares.
   const quality = $('#quality');
-  quality.value = store.get('quality', '1080');
-  function syncQualityLabel() {
+  $('#lvQuality').innerHTML = quality.innerHTML;
+  const qualities = [quality, $('#lvQuality')];
+  function setQuality(v) {
+    qualities.forEach((q) => { q.value = v; });
     const opt = quality.options[quality.selectedIndex];
-    $('#qualityLabel').textContent = opt ? opt.textContent.replace(/\s*\(.*\)/, '') : '';
+    const label = opt ? opt.textContent.replace(/\s*\(.*\)/, '') : '';
+    $$('.quality-label').forEach((l) => { l.textContent = label; });
   }
-  quality.addEventListener('change', () => { store.set('quality', quality.value); syncQualityLabel(); });
-  syncQualityLabel();
+  qualities.forEach((q) => q.addEventListener('change', () => {
+    store.set('quality', q.value);
+    setQuality(q.value);
+  }));
+  setQuality(store.get('quality', '1080'));
 
-  $('#skipHist').checked = store.get('skipHist', true);
-  $('#skipHist').addEventListener('change', (e) => store.set('skipHist', e.target.checked));
-  $('#allowList').checked = store.get('allowList', false);
-  $('#allowList').addEventListener('change', (e) => store.set('allowList', e.target.checked));
+  function bindSwitch(sel, key, def, onChange) {
+    $(sel).checked = store.get(key, def);
+    $(sel).addEventListener('change', (e) => {
+      store.set(key, e.target.checked);
+      if (onChange) onChange();
+    });
+  }
+  bindSwitch('#skipHist', 'skipHist', true);
+  bindSwitch('#findLists', 'findLists', true, syncField);
+  bindSwitch('#numberLists', 'numberLists', true);
+
+  const SORTS = {
+    site: ['Por sitio', 'YouTube, TikTok, Facebook…'],
+    channel: ['Por canal o autor', 'una carpeta por cada canal'],
+    none: ['Sin subcarpetas', 'todos juntos'],
+  };
+  const sortBy = $('#sortBy');
+  function syncSort() {
+    $('#sortLabel').textContent = SORTS[sortBy.value][0];
+    const loose = { site: 'YouTube/', channel: 'Nombre del canal/', none: '' }[sortBy.value];
+    $('#sortHint').textContent = 'Un video suelto queda en Videos/' + loose +
+      ', y una lista en Videos/Nombre de la lista/. El MP3 va igual, dentro de Audio.';
+  }
+  sortBy.value = store.get('sortBy', 'site');
+  sortBy.addEventListener('change', () => { store.set('sortBy', sortBy.value); syncSort(); });
+  syncSort();
 
   // ------------------------------------------------------------ historial
   function renderHistory() {
@@ -319,10 +452,14 @@
     $('#histText').textContent = n + (n === 1 ? ' video' : ' videos');
     $('#clearHist').disabled = n === 0;
   }
+  // El MP3 y el MP4 de un mismo video cuentan aparte. Los registros viejos no dicen cuál era: valen por ambos.
+  const sameFile = (h, key, fmt) => h.key === key && (!h.fmt || h.fmt === fmt);
+  const inHistory = (key, fmt) => history.find((h) => sameFile(h, key, fmt));
   function addHistory(item) {
-    history = history.filter((h) => h.key !== item.key);
-    history.push({ key: item.key, url: item.url, title: item.title || '', date: Date.now() });
-    if (history.length > 2000) history = history.slice(-2000);
+    const fmt = item.opts.format;
+    history = history.filter((h) => !sameFile(h, item.key, fmt));
+    history.push({ key: item.key, url: item.url, title: item.title || '', date: Date.now(), fmt });
+    if (history.length > 5000) history = history.slice(-5000);
     store.set('history', history);
     renderHistory();
   }
@@ -337,6 +474,18 @@
 
   // ----------------------------------------------------------------- cola
   const isActive = (i) => i.status === 'pending' || i.status === 'running';
+  const isOpen = (i) => isActive(i) || i.status === 'paused'; // todavía le falta terminar
+  const canRetry = (i) => i.status === 'paused' || i.status === 'error' || i.status === 'cancelled';
+  const byId = (id) => state.queue.filter((i) => i.id === id);
+  const inGroup = (gid) => state.queue.filter((i) => i.group === gid).sort((a, b) => a.n - b.n);
+  const plural = (n, one, many) => n + ' ' + (n === 1 ? one : many || one + 's');
+  const noun = (fmt) => (fmt === 'mp3' ? 'audio' : 'video');
+
+  // «Limpiar» quita lo terminado, pero no toca las listas que siguen a medias.
+  function clearable() {
+    const busy = new Set(state.queue.filter((i) => i.group && isOpen(i)).map((i) => i.group));
+    return state.queue.filter((i) => !isOpen(i) && !busy.has(i.group));
+  }
 
   function updateButtons() {
     const n = extractUrls($('#urls').value).length;
@@ -344,11 +493,15 @@
     $('#updateBtn').disabled = !state.ready || state.updating || state.running;
 
     const active = state.queue.filter(isActive).length;
+    const paused = state.queue.filter((i) => i.status === 'paused').length;
     const badge = $('#badge');
     badge.hidden = active === 0;
     badge.textContent = active;
-    $('#cancelBar').hidden = active === 0;
-    $('#clearDone').hidden = state.queue.length === 0 || state.queue.every(isActive);
+    $('#queueBar').hidden = active + paused === 0;
+    $('#resumeBtn').hidden = paused === 0 || active > 0;
+    $('#resumeBtn').disabled = !state.ready || state.updating;
+    $('#resumeBtn').textContent = 'Reanudar ' + plural(paused, 'descarga');
+    $('#clearDone').hidden = clearable().length === 0;
   }
 
   function statusText(i) {
@@ -360,6 +513,7 @@
         return eta ? 'Faltan ' + eta : 'Descargando';
       }
       case 'done': return i.uri ? 'Listo · toca para abrir o eliminar' : 'Listo';
+      case 'paused': return i.error ? 'En pausa · ' + i.error : 'En pausa';
       case 'error': return i.error || 'Error desconocido';
       case 'cancelled': return 'Cancelada';
       case 'skipped': return 'Ya estaba en el historial';
@@ -367,16 +521,17 @@
     }
   }
 
+  const roundBtn = (attr, id, label, name) =>
+    '<button class="dl-x" type="button" data-' + attr + '="' + id + '" aria-label="' + label + '">' + icon(name) + '</button>';
+
   function endControl(i) {
     if (isActive(i)) {
-      if (i.status === 'running' && i.progress > 0) {
-        return '<span class="dl-pct">' + Math.floor(i.progress) + '%</span>' +
-          '<button class="dl-x" data-cancel="' + i.id + '" aria-label="Cancelar">' + icon('close') + '</button>';
-      }
-      return '<button class="dl-x" data-cancel="' + i.id + '" aria-label="Cancelar">' + icon('close') + '</button>';
+      const pct = i.status === 'running' && i.progress > 0
+        ? '<span class="dl-pct">' + Math.floor(i.progress) + '%</span>' : '';
+      return pct + roundBtn('cancel', i.id, 'Cancelar', 'close');
     }
+    if (canRetry(i)) return roundBtn('retry', i.id, i.status === 'paused' ? 'Reanudar' : 'Reintentar', 'retry');
     if (i.status === 'done') return '<span class="dl-end">' + icon('check') + '</span>';
-    if (i.status === 'error') return '<span class="dl-end">' + icon('alert') + '</span>';
     if (i.status === 'skipped') return '<span class="dl-end">' + icon('skip') + '</span>';
     return '';
   }
@@ -384,24 +539,97 @@
   function rowHtml(i) {
     const p = i.status === 'done' ? 100 : Math.max(0, Math.min(100, i.progress || 0));
     const open = i.status === 'done' && i.uri ? ' data-open="' + i.id + '" role="button" tabindex="0"' : '';
-    return '<li class="dl ' + i.status + '" data-id="' + i.id + '"' + open + ' style="--p:' + p + '%">' +
-      '<span class="dl-ico">' + icon(i.opts.format === 'mp3' ? 'music' : 'film') + '</span>' +
+    const lead = i.group ? '<span class="dl-num">' + i.n + '</span>'
+      : '<span class="dl-ico">' + icon(i.opts.format === 'mp3' ? 'music' : 'film') + '</span>';
+    return '<li class="dl ' + i.status + '" data-id="' + i.id + '"' + open + ' style="--p:' + p + '%">' + lead +
       '<div class="dl-body"><span class="dl-t">' + esc(i.title || i.url) + '</span>' +
       '<span class="dl-s">' + esc(statusText(i)) + '</span></div>' +
       endControl(i) + '</li>';
   }
 
-  // Reconstruye toda la lista (cambios de estado).
+  // Resumen de una lista: cuántos van, qué se está bajando y en qué estado quedó.
+  function groupStats(items) {
+    const s = { total: items.length, done: 0, waiting: 0, paused: 0, error: 0, cancelled: 0, cur: null };
+    items.forEach((i) => {
+      if (i.status === 'running') s.cur = i;
+      else if (i.status === 'pending') s.waiting++;
+      else s[i.status]++;
+    });
+    const over = s.done + s.error + s.cancelled;
+    s.pos = Math.min(s.total, over + 1);
+    s.pct = ((over + (s.cur ? (s.cur.peak || 0) / 100 : 0)) * 100) / s.total;
+    s.status = s.cur ? 'running' : s.waiting ? 'pending' : s.paused ? 'paused'
+      : s.done === s.total ? 'done' : s.error ? 'error' : 'cancelled';
+    s.fmt = items[0].opts.format;
+    return s;
+  }
+
+  function groupText(s) {
+    const ready = s.done + ' de ' + s.total + ' listos';
+    if (s.cur) {
+      const eta = s.cur.progress > 0 ? fmtEta(s.cur.eta) : '';
+      return s.pos + ' de ' + s.total + (eta ? ' · a este le faltan ' + eta : '');
+    }
+    if (s.waiting) return (s.done ? ready : plural(s.total, noun(s.fmt))) + ' · En espera';
+    if (s.paused) return ready + ' · En pausa';
+    if (s.status === 'done') return plural(s.total, noun(s.fmt)) + ' · Listo';
+    return [ready, s.error && s.error + ' con error', s.cancelled && plural(s.cancelled, 'cancelado')]
+      .filter(Boolean).join(' · ');
+  }
+
+  function groupHtml(g, items) {
+    const s = groupStats(items);
+    const end = s.cur || s.waiting ? roundBtn('gcancel', g.id, 'Cancelar la lista', 'close')
+      : s.status === 'done' ? '<span class="dl-end">' + icon('check') + '</span>'
+        : roundBtn('gretry', g.id, s.paused ? 'Reanudar la lista' : 'Reintentar los que faltan', 'retry');
+    let html = '<li class="grp"><div class="dl ' + s.status + '" data-gid="' + g.id + '" data-gopen="' + g.id +
+      '" role="button" tabindex="0" aria-expanded="' + !!g.open + '" style="--p:' + s.pct + '%">' +
+      '<span class="dl-ico">' + icon('folder') + '</span>' +
+      '<div class="dl-body"><span class="dl-t">' + esc(g.title) + '</span>' +
+      '<span class="dl-s">' + esc(groupText(s)) + '</span>' +
+      '<span class="dl-n">' + esc(s.cur ? s.cur.title : '') + '</span></div>' +
+      end + '<span class="dl-fold">' + icon('chevron') + '</span></div>';
+    if (g.open) {
+      const shown = g.shown || 50;
+      if (s.done > 1) {
+        html += '<button class="tonal wide" type="button" data-gplay="' + g.id + '">Reproducir los ' + s.done + ' en orden</button>';
+      }
+      html += '<ul class="queue sub">' + items.slice(0, shown).map(rowHtml).join('') + '</ul>';
+      if (items.length > shown) {
+        html += '<button class="tonal wide" type="button" data-gmore="' + g.id + '">Mostrar más (' + (items.length - shown) + ')</button>';
+      }
+    }
+    return html + '</li>';
+  }
+
+  // Reconstruye toda la cola (cambios de estado): lo más nuevo arriba y una sola tarjeta por lista.
   function renderQueue() {
-    $('#queue').innerHTML = state.queue.slice().reverse().map(rowHtml).join('');
+    const seen = new Set();
+    const rows = [];
+    state.queue.forEach((i) => {
+      if (!i.group) rows.push(rowHtml(i));
+      else if (!seen.has(i.group)) {
+        seen.add(i.group);
+        rows.push(groupHtml(state.groups[i.group], inGroup(i.group)));
+      }
+    });
+    $('#queue').innerHTML = rows.reverse().join('');
     $('#empty').hidden = state.queue.length > 0;
     updateButtons();
   }
 
-  // Solo actualiza la fila que avanza, para no interrumpir toques.
+  // Solo actualiza lo que avanza, para no interrumpir toques.
   function updateRow(item) {
+    if (item.group) {
+      const card = $('#queue [data-gid="' + item.group + '"]');
+      if (!card) return renderQueue();
+      const s = groupStats(inGroup(item.group));
+      card.style.setProperty('--p', s.pct + '%');
+      card.querySelector('.dl-s').textContent = groupText(s);
+      card.querySelector('.dl-n').textContent = item.title;
+    }
     const li = $('#queue [data-id="' + item.id + '"]');
-    if (!li) return renderQueue();
+    if (!li) return item.group ? undefined : renderQueue();
     const p = Math.max(0, Math.min(100, item.progress || 0));
     li.style.setProperty('--p', p + '%');
     li.querySelector('.dl-t').textContent = item.title || item.url;
@@ -411,45 +639,59 @@
     else if (item.progress > 0) renderQueue();
   }
 
-  // Agrega enlaces a la cola con los ajustes actuales y arranca las descargas.
-  function enqueueUrls(urls) {
-    const opts = {
-      format: state.format,
-      maxHeight: parseInt(quality.value, 10) || 0,
-      playlist: $('#allowList').checked,
-    };
-    const skip = $('#skipHist').checked;
-    let added = 0;
+  function newItem(url, opts, extra) {
+    return Object.assign({
+      id: 'dl_' + Date.now() + '_' + (seq++), url, key: videoKey(url), title: '',
+      status: 'pending', progress: 0, eta: 0, logIdx: 0, opts,
+    }, extra);
+  }
 
-    urls.forEach((entry) => {
-      // Cada entrada es un enlace o {url, format, maxHeight, title} elegidos en el navegador.
-      const isObj = entry && typeof entry === 'object';
-      const url = isObj ? entry.url : entry;
-      const o = isObj
-        ? Object.assign({}, opts, {
-            format: entry.format || opts.format,
-            maxHeight: entry.maxHeight != null ? entry.maxHeight : opts.maxHeight,
-          })
-        : opts;
-      const key = videoKey(url);
-      const base = {
-        id: 'dl_' + Date.now() + '_' + (seq++), url, key, progress: 0, eta: 0,
-        title: (isObj && entry.title) || '', logIdx: 0, opts: o,
-      };
-      const seen = skip && history.find((h) => h.key === key);
-      if (seen) {
-        state.queue.push(Object.assign(base, { status: 'skipped', title: seen.title || '' }));
-      } else {
-        state.queue.push(Object.assign(base, { status: 'pending' }));
-        added++;
-      }
-    });
-
+  function addToQueue(items) {
+    state.queue.push(...items);
+    persist();
     renderQueue();
     showTab('dl');
-    if (added) runQueue();
-    else toast(urls.length === 1 ? 'Ese video ya estaba descargado' : 'Todos esos videos ya estaban descargados');
-    return added;
+    runQueue();
+  }
+
+  // ¿Este enlace se abre como lista? Si trae un video suelto, depende del ajuste «Detectar listas».
+  function asList(url) {
+    const l = listOf(url);
+    return l && (!l.video || $('#findLists').checked) ? l : null;
+  }
+
+  // Reparte los enlaces: los videos van directo a la cola; las listas se abren para elegir qué bajar.
+  // Cada entrada es un enlace o {url, format, maxHeight, title} elegidos en el navegador.
+  function submit(entries) {
+    const loose = [];
+    const lists = [];
+    entries.forEach((e) => {
+      const l = asList(e.url || e);
+      if (l) lists.push(l); else loose.push(e);
+    });
+    if (loose.length) enqueueUrls(loose);
+    if (lists.length) openLists(lists);
+  }
+
+  // Agrega videos sueltos a la cola con los ajustes actuales y arranca las descargas.
+  function enqueueUrls(urls) {
+    const skip = $('#skipHist').checked;
+    let added = 0;
+    const items = urls.map((entry) => {
+      const pick = typeof entry === 'object' ? entry : { url: entry };
+      const format = pick.format || state.format;
+      const opts = Object.assign({
+        format, maxHeight: pick.maxHeight != null ? pick.maxHeight : parseInt(quality.value, 10) || 0,
+      }, looseFolder(pick.url, format));
+      const item = newItem(pick.url, opts, { title: pick.title || '' });
+      const seen = skip && inHistory(item.key, format);
+      if (seen) return Object.assign(item, { status: 'skipped', title: seen.title || item.title });
+      added++;
+      return item;
+    });
+    if (added) rememberFolder();
+    addToQueue(items);
+    if (!added) toast(urls.length === 1 ? 'Ese video ya estaba descargado' : 'Todos esos videos ya estaban descargados');
   }
 
   $('#startBtn').addEventListener('click', () => {
@@ -457,7 +699,254 @@
     if (!urls.length) return;
     $('#urls').value = '';
     syncField();
-    enqueueUrls(urls);
+    submit(urls);
+  });
+
+  // ------------------------------------------- elegir videos de una lista
+  const lv = { open: false, id: '', src: null, info: null, sel: new Set(), touched: false, shown: 0, waiting: [] };
+  const LV_PAGE = 100;
+  const BLOCKED = {
+    private: 'Privado',
+    deleted: 'Eliminado',
+    members: 'Solo para miembros',
+    upcoming: 'Aún no se estrena',
+    live: 'En vivo ahora',
+  };
+
+  function openLists(lists) {
+    lv.waiting.push(...lists);
+    if (!lv.open) nextList();
+  }
+
+  // Cierra la lista abierta y sigue con la próxima, por si se pegaron varias.
+  function nextList() {
+    if (lv.id) YtDlp.cancel({ id: lv.id }).catch(() => {});
+    lv.id = '';
+    lv.info = null;
+    lv.src = lv.waiting.shift() || null;
+    lv.open = !!lv.src;
+    $('#listView').hidden = !lv.open;
+    if (lv.open) loadList();
+  }
+
+  async function loadList() {
+    const id = 'list_' + Date.now() + '_' + (seq++);
+    lv.id = id;
+    showStep('wait');
+    try {
+      const r = await YtDlp.listInfo({ id, url: lv.src.url });
+      if (lv.id !== id) return; // se cerró mientras se leía
+      lv.id = '';
+      if (!r.list) justVideo(lv.src.video || lv.src.url);
+      else if (!r.entries.length) showStep('fail', 'La lista está vacía.');
+      else showList(r);
+    } catch (e) {
+      if (lv.id !== id) return;
+      lv.id = '';
+      const raw = (e && e.message) || String(e);
+      log('No se pudo leer la lista: ' + raw);
+      showStep('fail', friendly(raw));
+    }
+  }
+
+  function justVideo(url) {
+    nextList();
+    enqueueUrls([url]);
+  }
+
+  function showStep(step, msg) {
+    $('#lvWait').hidden = step !== 'wait';
+    $('#lvFail').hidden = step !== 'fail';
+    $('#lvMain').hidden = step !== 'ready';
+    $('#lvBar').hidden = step !== 'ready';
+    $('#lvOnly').hidden = !lv.src.video;
+    $('#lvFailText').textContent = msg || '';
+  }
+
+  function showList(r) {
+    let title = (r.title || 'Lista').replace(/^Album - /, '');
+    if (lv.src.channel) title = title.replace(/ - (Videos|Shorts|Live)$/, '');
+    lv.info = {
+      title,
+      by: r.by && r.by !== title ? r.by : '',
+      cut: !!r.cut,
+      entries: r.entries.map((e) => Object.assign({}, e, {
+        key: e.url ? videoKey(e.url) : lv.src.url + '#' + (e.id || e.n),
+        title: e.block === 'private' || e.block === 'deleted' ? 'Video no disponible' : e.title || 'Video ' + e.n,
+      })),
+    };
+    lv.touched = false;
+    lv.shown = LV_PAGE;
+    $('#lvFolder').value = cleanFolder(title) || 'Lista';
+    showStep('ready');
+    renderList();
+    $('#listView .scroll').scrollTop = 0;
+  }
+
+  // Marca lo que ya se tiene en ese formato y, mientras no se toque la selección, elige todo lo demás.
+  function markList() {
+    const fmt = state.format;
+    const have = new Set(history.filter((h) => !h.fmt || h.fmt === fmt).map((h) => h.key));
+    const queued = new Set(state.queue.filter((i) => isOpen(i) && i.opts.format === fmt).map((i) => i.key));
+    lv.info.entries.forEach((e) => { e.have = have.has(e.key); e.queued = queued.has(e.key); });
+    if (lv.touched) return;
+    const skip = $('#skipHist').checked;
+    lv.sel = new Set(lv.info.entries
+      .filter((e) => !e.block && !e.queued && !(skip && e.have)).map((e) => e.n));
+  }
+
+  function fmtTotal(sec) {
+    const min = Math.round(sec / 60);
+    return min < 60 ? min + ' min' : Math.floor(min / 60) + ' h' + (min % 60 ? ' ' + (min % 60) + ' min' : '');
+  }
+
+  function pickRow(e) {
+    const tag = BLOCKED[e.block] || (e.queued ? 'Ya está en la cola' : e.have ? 'Ya descargado' : '');
+    return '<li><label class="pk' + (e.block ? ' off' : '') + '">' +
+      '<input class="chk" type="checkbox" data-n="' + e.n + '"' +
+      (lv.sel.has(e.n) ? ' checked' : '') + (e.block ? ' disabled' : '') + '>' +
+      '<span class="pk-n">' + e.n + '</span>' +
+      '<span class="pk-b"><span class="pk-t">' + esc(e.title) + '</span>' +
+      '<span class="pk-s">' + esc([e.duration ? fmtEta(e.duration) : '', tag].filter(Boolean).join(' · ')) + '</span></span>' +
+      '</label></li>';
+  }
+
+  function renderList() {
+    markList();
+    const { title, by, cut, entries } = lv.info;
+    const have = entries.filter((e) => e.have).length;
+    const secs = entries.reduce((t, e) => t + (e.duration || 0), 0);
+    $('#lvTitle').textContent = title;
+    $('#lvSub').textContent = [
+      (cut ? 'Los primeros ' : '') + plural(entries.length, 'video'),
+      secs ? fmtTotal(secs) : '', by,
+      have ? (have === 1 ? '1 ya descargado' : have + ' ya descargados') : '',
+    ].filter(Boolean).join(' · ');
+    $('#lvItems').innerHTML = entries.slice(0, lv.shown).map(pickRow).join('');
+    $('#lvMore').hidden = entries.length <= lv.shown;
+    $('#lvMore').textContent = 'Mostrar más (' + (entries.length - lv.shown) + ')';
+    syncPick();
+  }
+
+  const listFolder = () =>
+    joinPath(typeFolder(state.format), state.folder, cleanFolder($('#lvFolder').value) || 'Lista');
+
+  function syncPick() {
+    const n = lv.sel.size;
+    const can = lv.info.entries.filter((e) => !e.block).length;
+    const all = $('#lvAll');
+    all.checked = n > 0 && n === can;
+    all.indeterminate = n > 0 && n < can;
+    all.disabled = can === 0;
+    $('#lvCount').textContent = n + ' de ' + lv.info.entries.length;
+    $('#lvGo').disabled = n === 0;
+    $('#lvGo').textContent = n ? 'Descargar ' + plural(n, noun(state.format)) : 'Elige al menos un video';
+    $('#lvPath').textContent = 'Se guarda en ' + listFolder() + '/';
+  }
+
+  function lvFormatChanged() {
+    if (lv.info) renderList();
+  }
+
+  $('#lvClose').addEventListener('click', nextList);
+  $('#lvRetry').addEventListener('click', loadList);
+  $('#lvOnly').addEventListener('click', () => justVideo(lv.src.video));
+  $('#lvFolder').addEventListener('input', syncPick);
+  $('#lvMore').addEventListener('click', () => { lv.shown += LV_PAGE; renderList(); });
+  $('#lvItems').addEventListener('change', (e) => {
+    const n = Number(e.target.dataset.n);
+    if (e.target.checked) lv.sel.add(n); else lv.sel.delete(n);
+    lv.touched = true;
+    syncPick();
+  });
+  $('#lvAll').addEventListener('change', (e) => {
+    lv.sel = new Set(e.target.checked ? lv.info.entries.filter((x) => !x.block).map((x) => x.n) : []);
+    lv.touched = true;
+    renderList();
+  });
+
+  // Cada video entra por separado: se guarda en cuanto termina y, si uno falla, los demás siguen.
+  $('#lvGo').addEventListener('click', () => {
+    const { title, entries } = lv.info;
+    const picked = entries.filter((e) => lv.sel.has(e.n));
+    if (!picked.length) return;
+    const gid = 'g_' + Date.now() + '_' + (seq++);
+    const typed = cleanFolder($('#lvFolder').value);
+    state.groups[gid] = { id: gid, title: typed && typed !== cleanFolder(title) ? typed : title };
+    // En un canal, el número cambiaría con cada video nuevo: ahí no se numera.
+    const digits = $('#numberLists').checked && !lv.src.channel
+      ? Math.max(2, String(entries[entries.length - 1].n).length) : 0;
+    const base = { format: state.format, maxHeight: parseInt(quality.value, 10) || 0, folder: listFolder() };
+    const items = picked.map((e) => newItem(
+      e.url || lv.src.url,
+      Object.assign({ prefix: digits ? String(e.n).padStart(digits, '0') + ' - ' : '' }, base),
+      { key: e.key, title: e.title, group: gid, n: e.n, pick: e.url ? 0 : e.n }
+    ));
+    rememberFolder();
+    nextList();
+    addToQueue(items);
+  });
+
+  // ------------------------------------------------- elegir la carpeta
+  // Las que ya se usaron y las que hay en el teléfono; las de los sitios son automáticas.
+  function knownFolders() {
+    const sites = SITE_NAMES.map((s) => s[1]);
+    const found = lib.all.video.concat(lib.all.audio).filter(isMine)
+      .map((x) => x.path.slice(HOME.length).split('/')[1]);
+    const names = [state.folder].concat(store.get('folders', []), found).filter((n) => n && !sites.includes(n));
+    return Array.from(new Set(names)).slice(0, 40);
+  }
+
+  function rememberFolder() {
+    if (!state.folder) return;
+    const rest = store.get('folders', []).filter((n) => n !== state.folder);
+    store.set('folders', [state.folder].concat(rest).slice(0, 20));
+  }
+
+  function renderFolders() {
+    const row = (value, label, sub) =>
+      '<li><button type="button" class="opt" role="radio" aria-checked="' + (state.folder === value) +
+      '" data-folder="' + esc(value) + '"><span class="row-main"><span class="row-t">' + esc(label) + '</span>' +
+      (sub ? '<span class="row-s">' + esc(sub) + '</span>' : '') + '</span>' + icon('check') + '</button></li>';
+    const sort = SORTS[sortBy.value];
+    $('#fList').innerHTML = row('', 'Automática', sort[0] + ': ' + sort[1]) +
+      knownFolders().map((n) => row(n, n)).join('');
+  }
+
+  function setFolder(name) {
+    state.folder = name;
+    $('#folderPick').textContent = name || 'Automática';
+    closeFolders();
+  }
+
+  function closeFolders() {
+    $('#fSheet').hidden = true;
+    $('#fName').blur();
+  }
+
+  $('#folderRow').addEventListener('click', async () => {
+    $('#fName').value = '';
+    renderFolders();
+    $('#fSheet').hidden = false;
+    // Las carpetas que ya existen salen de la biblioteca, si se le dio acceso.
+    if (lib.loadedAt || !YtDlp) return;
+    try {
+      const r = await YtDlp.mediaAccess();
+      if (!r || !r.granted) return;
+      await loadLibrary();
+      if (!$('#fSheet').hidden) renderFolders();
+    } catch (e) { /* solo se ven las usadas */ }
+  });
+  $('#fScrim').addEventListener('click', closeFolders);
+  $('#fList').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-folder]');
+    if (b) setFolder(b.dataset.folder);
+  });
+  $('#fNew').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const name = cleanFolder($('#fName').value);
+    if (name) setFolder(name);
+    else toast('Escribe el nombre de la carpeta');
   });
 
   // -------------------------------------------------- navegador por sitio
@@ -495,7 +984,7 @@
     try {
       const r = await YtDlp.takePending();
       const items = (r && r.items) || [];
-      if (items.length) enqueueUrls(items);
+      if (items.length) submit(items);
     } catch (e) { /* nada pendiente */ }
   }
   setInterval(() => {
@@ -504,115 +993,205 @@
     checkShared();
   }, 1500);
 
+  // Mientras haya videos en espera, Android mantiene viva la app aunque esté en segundo plano.
+  async function holdService(active, note) {
+    try { await YtDlp.setQueueActive(Object.assign({ active }, note)); } catch (e) { /* sigue sin servicio */ }
+  }
+
+  function doneNote(items) {
+    const ok = items.filter((i) => i.status === 'done').length;
+    const bad = items.filter((i) => i.status === 'error' || i.status === 'paused').length;
+    if (!document.hidden || !(ok + bad)) return {};
+    const gid = items[0].group;
+    const one = gid && items.every((i) => i.group === gid);
+    return {
+      doneTitle: one ? state.groups[gid].title : 'Descargas terminadas',
+      doneText: plural(ok, 'archivo listo', 'archivos listos') + (bad ? ' · ' + bad + ' sin descargar' : ''),
+    };
+  }
+
   async function runQueue() {
-    if (state.running) return;
+    if (state.running || !state.ready || !state.queue.some((i) => i.status === 'pending')) return;
     state.running = true;
     updateButtons();
+    const ran = [];
+    let offline = []; // fallas de conexión seguidas
+    await holdService(true);
     try {
       for (;;) {
-        const item = state.queue.find((i) => i.status === 'pending');
+        // Un video suelto se adelanta a lo que falte de una lista: no tiene que esperar a que acabe.
+        const item = state.queue.find((i) => i.status === 'pending' && !i.group) ||
+          state.queue.find((i) => i.status === 'pending');
         if (!item) break;
-        await downloadItem(item);
+        const prev = ran[ran.length - 1];
+        await downloadItem(item, prev && prev.group && prev.group === item.group);
+        ran.push(item);
+
+        const raw = item.status === 'error' ? item.raw : '';
+        offline = isOffline(raw) ? offline.concat(item) : [];
+        const halt = STOP_ALL.test(raw) ? [item] : offline.length >= 3 ? offline : null;
+        const rest = state.queue.filter((i) => i.status === 'pending');
+        // Seguir solo llenaría la cola de errores: se pausa lo que falta.
+        if (halt && rest.length) {
+          halt.concat(rest).forEach((i) => { i.status = 'paused'; });
+          toast('Pausé la cola. ' + item.error);
+          persist();
+          renderQueue();
+        }
       }
     } finally {
       state.running = false;
+      holdService(false, doneNote(ran));
       updateButtons();
     }
   }
 
-  async function downloadItem(item) {
-    item.status = 'running';
-    renderQueue();
-    log('▶ ' + item.url);
+  // Lee el avance nativo de una descarga y lo refleja en pantalla.
+  async function poll(item) {
+    const s = await YtDlp.getProgress({ id: item.id, since: item.logIdx });
+    item.progress = s.progress || 0;
+    item.peak = Math.max(item.peak || 0, item.progress);
+    item.eta = s.eta || 0;
+    (s.logs || []).forEach((l) => {
+      log(l);
+      const t = item.group ? null : parseTitle(l);
+      if (t) item.title = t;
+    });
+    item.logIdx = s.logCount || item.logIdx;
+    if (item.status === 'running') updateRow(item);
+    return s;
+  }
 
+  // Textos de la notificación; en una lista, la barra muestra el avance total.
+  function noteFor(item) {
+    if (!item.group) return { noteTitle: item.title || 'Descargando', noteText: '', noteFrom: 0, noteSpan: 100 };
+    const s = groupStats(inGroup(item.group));
+    return {
+      noteTitle: state.groups[item.group].title,
+      noteText: s.pos + ' de ' + s.total + ' · ' + item.title,
+      noteFrom: ((s.pos - 1) * 100) / s.total,
+      noteSpan: 100 / s.total,
+    };
+  }
+
+  async function downloadItem(item, sameList) {
+    Object.assign(item, { status: 'running', progress: 0, peak: 0, eta: 0, logIdx: 0, error: '', raw: '', stop: false });
+    persist();
+    renderQueue();
+    log('▶ ' + (item.title || item.url));
+
+    let busy = false;
     const timer = setInterval(async () => {
-      try {
-        const s = await YtDlp.getProgress({ id: item.id, since: item.logIdx });
-        item.progress = s.progress || 0;
-        item.eta = s.eta || 0;
-        (s.logs || []).forEach((l) => {
-          log(l);
-          const t = parseTitle(l);
-          if (t) item.title = t;
-        });
-        item.logIdx = s.logCount || item.logIdx;
-        if (item.status === 'running') updateRow(item);
-      } catch (e) { /* siguiente ciclo */ }
+      if (busy) return;
+      busy = true;
+      try { await poll(item); } catch (e) { /* siguiente ciclo */ }
+      busy = false;
     }, 500);
 
     try {
-      const res = await YtDlp.download({
+      const res = await YtDlp.download(Object.assign({
         id: item.id,
         url: item.url,
-        format: item.opts.format,
-        maxHeight: item.opts.maxHeight,
-        playlist: item.opts.playlist,
-      });
-      if (res && res.cancelled) {
-        item.status = 'cancelled';
-      } else {
-        item.status = 'done';
-        item.progress = 100;
-        item.files = (res && res.files) || [];
-        const outs = (res && res.items) || [];
-        if (outs[0]) applyOut(item, outs[0]);
-        else if (!item.title && item.files[0]) item.title = item.files[0].split('/').pop().replace(/\.[^.]+$/, '');
-        // Listas de reproducción: cada archivo adicional queda como su propia fila.
-        outs.slice(1).forEach((o) => {
-          const extra = {
-            id: 'dl_' + Date.now() + '_' + (seq++), url: item.url, key: item.key + '#' + o.name,
-            progress: 100, eta: 0, logIdx: 0, opts: item.opts, status: 'done', files: [o.path],
-          };
-          applyOut(extra, o);
-          state.queue.push(extra);
-        });
-        addHistory(item);
-        persistLibrary();
-        log('Listo: ' + (item.title || item.url));
-      }
+        pick: item.pick || 0,
+        // Un respiro entre los videos de una lista: los sitios bloquean a quien pide demasiado seguido.
+        wait: sameList ? Math.round(1500 + Math.random() * 2000) : 0,
+      }, item.opts, noteFor(item)));
+      if (res && res.cancelled) item.status = 'cancelled';
+      else finishItem(item, res);
     } catch (e) {
-      item.status = 'error';
-      item.error = (e && e.message) || String(e);
-      log('Error: ' + item.error);
+      failItem(item, (e && e.message) || String(e));
     } finally {
       clearInterval(timer);
+      persist();
       renderQueue();
     }
   }
 
-  async function cancelItem(id) {
-    const item = state.queue.find((i) => i.id === id);
-    if (!item) return;
-    if (item.status === 'pending') {
-      item.status = 'cancelled';
-    } else if (item.status === 'running') {
-      try { await YtDlp.cancel({ id }); } catch (e) { /* ya terminó */ }
+  function finishItem(item, res) {
+    const outs = (res && res.items) || [];
+    item.status = 'done';
+    item.progress = 100;
+    item.files = (res && res.files) || [];
+    if (outs[0]) applyOut(item, outs[0]);
+    // Una publicación con varios videos: cada archivo adicional queda como su propia fila.
+    if (!item.group) {
+      outs.slice(1).forEach((o) => {
+        const extra = newItem(item.url, item.opts, { key: item.key + '#' + o.name, status: 'done', progress: 100 });
+        applyOut(extra, o);
+        state.queue.push(extra);
+      });
     }
+    addHistory(item);
+    lib.loadedAt = 0; // la biblioteca se vuelve a leer al abrirla
+    log('Listo: ' + (item.title || item.url));
+  }
+
+  function failItem(item, raw) {
+    item.status = 'error';
+    item.raw = raw;
+    item.error = friendly(raw);
+    log('Error: ' + raw);
+  }
+
+  function retry(items) {
+    if (!state.ready) { toast('Espera a que el motor termine de prepararse'); return; }
+    items.forEach((i) => { i.status = 'pending'; i.error = ''; });
+    persist();
     renderQueue();
+    runQueue();
+  }
+
+  async function cancelItems(items) {
+    const running = items.find((i) => i.status === 'running');
+    items.forEach((i) => { if (i.status === 'pending' || i.status === 'paused') i.status = 'cancelled'; });
+    persist();
+    renderQueue();
+    if (!running) return;
+    running.stop = true;
+    try { await YtDlp.cancel({ id: running.id }); } catch (e) { /* ya terminó */ }
+  }
+
+  async function playGroup(gid) {
+    const items = inGroup(gid).filter((i) => i.status === 'done' && i.uri);
+    try {
+      await YtDlp.playMedia({
+        kind: items[0].opts.format === 'mp3' ? 'audio' : 'video',
+        index: 0,
+        items: items.map((i) => ({ uri: i.uri, title: i.title })),
+      });
+    } catch (e) {
+      toast((e && e.message) || 'No se pudo abrir el reproductor');
+    }
   }
 
   $('#queue').addEventListener('click', (e) => {
-    const btn = e.target.closest('[data-cancel]');
-    if (btn) { cancelItem(btn.dataset.cancel); return; }
-    const row = e.target.closest('[data-open]');
-    if (row) openSheet(state.queue.find((i) => i.id === row.dataset.open));
+    const el = e.target.closest(
+      '[data-cancel],[data-retry],[data-gcancel],[data-gretry],[data-gplay],[data-gmore],[data-gopen],[data-open]'
+    );
+    if (!el) return;
+    const d = el.dataset;
+    if (d.cancel) cancelItems(byId(d.cancel));
+    else if (d.retry) retry(byId(d.retry));
+    else if (d.gcancel) cancelItems(inGroup(d.gcancel));
+    else if (d.gretry) retry(inGroup(d.gretry).filter(canRetry));
+    else if (d.gplay) playGroup(d.gplay);
+    else if (d.gmore) { state.groups[d.gmore].shown = (state.groups[d.gmore].shown || 50) + 100; renderQueue(); }
+    else if (d.gopen) { state.groups[d.gopen].open = !state.groups[d.gopen].open; renderQueue(); }
+    else openSheet(byId(d.open)[0]);
   });
   $('#queue').addEventListener('keydown', (e) => {
-    if (e.key !== 'Enter' && e.key !== ' ') return;
-    const row = e.target.closest('[data-open]');
-    if (row) { e.preventDefault(); openSheet(state.queue.find((i) => i.id === row.dataset.open)); }
+    if ((e.key !== 'Enter' && e.key !== ' ') || e.target.getAttribute('role') !== 'button') return;
+    e.preventDefault();
+    e.target.click();
   });
 
-  $('#cancelAllBtn').addEventListener('click', async () => {
-    state.queue.forEach((i) => { if (i.status === 'pending') i.status = 'cancelled'; });
-    const running = state.queue.find((i) => i.status === 'running');
-    renderQueue();
-    if (running) await cancelItem(running.id);
-  });
+  $('#cancelAllBtn').addEventListener('click', () => cancelItems(state.queue.filter(isOpen)));
+  $('#resumeBtn').addEventListener('click', () => retry(state.queue.filter((i) => i.status === 'paused')));
 
   $('#clearDone').addEventListener('click', () => {
-    state.queue = state.queue.filter(isActive);
-    persistLibrary();
+    const gone = new Set(clearable());
+    state.queue = state.queue.filter((i) => !gone.has(i));
+    persist();
     renderQueue();
   });
 
@@ -623,36 +1202,83 @@
     it.path = o.path;
     it.files = [o.path];
     const name = String(o.name || '').replace(/\.[^.]+$/, '');
-    if (name) it.title = name;
+    if (name && !(it.group && it.title)) it.title = name;
   }
 
-  // Las descargas terminadas se recuerdan para poder abrirlas o borrarlas después.
-  function persistLibrary() {
-    const list = state.queue
-      .filter((i) => i.status === 'done' && i.uri)
-      .slice(-60)
-      .map((i) => ({
-        id: i.id, url: i.url, key: i.key, title: i.title,
-        uri: i.uri, mime: i.mime, path: i.path, format: i.opts && i.opts.format,
-      }));
-    store.set('library', list);
-  }
-
-  function restoreLibrary() {
-    store.get('library', []).forEach((l) => {
-      if (!l || !l.uri) return;
-      state.queue.push({
-        id: l.id, url: l.url || '', key: l.key || '', title: l.title || '',
-        uri: l.uri, mime: l.mime, path: l.path, files: [l.path],
-        status: 'done', progress: 100, eta: 0, logIdx: 0,
-        opts: { format: l.format || 'mp4' },
+  // Se recuerda la cola: lo descargado, para abrirlo o borrarlo, y lo que falta, para reanudarlo.
+  function persist() {
+    const keep = state.queue.filter((i) =>
+      isOpen(i) || i.status === 'error' || (i.status === 'done' && i.uri) || (i.status === 'cancelled' && i.group));
+    let drop = keep.length - 800; // si son demasiadas, se olvidan las terminadas más viejas
+    const items = [];
+    const groups = {};
+    keep.forEach((i) => {
+      if (drop > 0 && i.status === 'done') { drop--; return; }
+      items.push({
+        id: i.id, url: i.url, key: i.key, title: i.title, status: i.status, error: i.error || undefined, opts: i.opts,
+        uri: i.uri, mime: i.mime, path: i.path, group: i.group, n: i.n, pick: i.pick,
       });
+      if (i.group) groups[i.group] = { id: i.group, title: state.groups[i.group].title };
     });
+    store.set('queue', { items, groups });
+  }
+
+  function restoreQueue() {
+    const saved = store.get('queue', null) || {
+      // Versiones anteriores a la 1.8 solo guardaban lo terminado.
+      items: store.get('library', []).filter((l) => l && l.uri)
+        .map((l) => Object.assign({ status: 'done', opts: { format: l.format || 'mp4' } }, l)),
+      groups: {},
+    };
+    state.groups = saved.groups || {};
+    state.queue = (saved.items || [])
+      .filter((i) => i && i.id && (!i.group || state.groups[i.group]))
+      .map((i) => Object.assign({ url: '', key: '', title: '', eta: 0, logIdx: 0 }, i, {
+        // Lo que quedó a medias espera a que el usuario lo reanude.
+        status: isOpen(i) ? 'paused' : i.status,
+        progress: i.status === 'done' ? 100 : 0,
+        files: i.path ? [i.path] : [],
+      }));
+  }
+
+  // Si la app se cerró a media descarga, esa siguió sola: se recoge su resultado o se retoma.
+  async function recover() {
+    let r;
+    try { r = await YtDlp.recover(); } catch (e) { return; }
+    const done = (r && r.done) || {};
+    const alive = (r && r.running) || [];
+    const mine = state.queue.filter((i) => i.status === 'paused');
+    mine.forEach((i) => { if (done[i.id]) finishItem(i, done[i.id]); });
+    const item = mine.find((i) => alive.includes(i.id));
+    if (item && !state.running) follow(item);
+    else if (mine.length) { persist(); renderQueue(); }
+  }
+
+  async function follow(item) {
+    state.running = true;
+    state.queue.forEach((i) => { if (i.status === 'paused') i.status = 'pending'; });
+    item.status = 'running';
+    renderQueue();
+    await holdService(true);
+    try {
+      while (!(await poll(item)).over) await new Promise((ok) => setTimeout(ok, 600));
+      const r = await YtDlp.recover();
+      if (r.done[item.id]) finishItem(item, r.done[item.id]);
+      else if (item.stop) item.status = 'cancelled';
+      else failItem(item, 'La descarga se interrumpió');
+    } catch (e) {
+      failItem(item, (e && e.message) || String(e));
+    }
+    state.running = false;
+    persist();
+    renderQueue();
+    if (state.queue.some((i) => i.status === 'pending')) runQueue();
+    else holdService(false, doneNote([item]));
   }
 
   function removeItem(item) {
     state.queue = state.queue.filter((i) => i !== item);
-    persistLibrary();
+    persist();
     renderQueue();
   }
 
@@ -729,7 +1355,7 @@
         const r = await YtDlp.deleteFile({ uri: it.uri });
         closeSheet();
         removeItem(it);
-        history = history.filter((h) => h.key !== it.key);
+        history = history.filter((h) => !sameFile(h, it.key, it.opts.format));
         store.set('history', history);
         renderHistory();
         toast(r && r.deleted === false ? 'El archivo ya no estaba en el teléfono' : 'Video eliminado');
@@ -746,7 +1372,8 @@
     kind: store.get('libKind', 'video'),
     all: { video: [], audio: [] },
     view: [],
-    folder: '',
+    folder: '', // clave de la carpeta abierta
+    folders: new Map(),
     q: '',
     shown: 0,
     loadedAt: 0,
@@ -768,6 +1395,18 @@
     return b >= 1e9 ? (b / 1e9).toFixed(1) + ' GB' : Math.max(1, Math.round(b / 1e6)) + ' MB';
   }
   const cleanArtist = (a) => (a && a !== '<unknown>' ? a : '');
+
+  // Las carpetas de esta app se distinguen por su ruta; las de otras, por su nombre.
+  const HOME = 'Download/VideoDownloaderPro/';
+  const isMine = (x) => (x.path || '').startsWith(HOME);
+  const folderKey = (x) => (isMine(x) ? x.path : 'n:' + x.folder);
+  // Videos/Medicina/Curso de ECG/ → «Medicina / Curso de ECG»
+  function folderName(x) {
+    if (!isMine(x)) return x.folder;
+    const parts = x.path.slice(HOME.length).split('/').filter(Boolean);
+    if (!parts.length) return 'Sin clasificar';
+    return parts.length > 1 ? parts.slice(1).join(' / ') : parts[0];
+  }
 
   function showGate(title, text, canAsk) {
     $('#libGate').hidden = false;
@@ -836,25 +1475,50 @@
       b.textContent = (k === 'video' ? 'Videos' : 'Audio') + ' (' + lib.all[k].length + ')';
       b.setAttribute('aria-checked', String(k === lib.kind));
     });
-    // carpetas del tipo actual
-    const counts = new Map();
-    lib.all[lib.kind].forEach((x) => counts.set(x.folder, (counts.get(x.folder) || 0) + 1));
-    if (lib.folder && !counts.has(lib.folder)) lib.folder = '';
-    const sel = $('#folderSel');
-    const folders = Array.from(counts.entries()).sort((a, b) => b[1] - a[1]);
-    sel.innerHTML = '<option value="">Todas las carpetas (' + lib.all[lib.kind].length + ')</option>' +
-      folders.map((f) => '<option value="' + esc(f[0]) + '">' + esc(f[0]) + ' (' + f[1] + ')</option>').join('');
-    sel.value = lib.folder;
-    $('#folderLabel').textContent = lib.folder || 'Todas';
+    // carpetas del tipo actual: primero las de esta app
+    const folders = new Map();
+    lib.all[lib.kind].forEach((x) => {
+      const k = folderKey(x);
+      const f = folders.get(k) || { key: k, name: folderName(x), mine: isMine(x), n: 0 };
+      f.n++;
+      folders.set(k, f);
+    });
+    if (lib.folder && !folders.has(lib.folder)) lib.folder = '';
+    lib.folders = folders;
+    const mine = Array.from(folders.values()).filter((f) => f.mine); // la más reciente primero
+    const rest = Array.from(folders.values()).filter((f) => !f.mine).sort((x, y) => y.n - x.n);
+    const opts = (label, list) => (list.length ? '<optgroup label="' + label + '">' +
+      list.map((f) => '<option value="' + esc(f.key) + '">' + esc(f.name) + ' (' + f.n + ')</option>').join('') +
+      '</optgroup>' : '');
+    $('#folderSel').innerHTML = '<option value="">Todas las carpetas (' + lib.all[lib.kind].length + ')</option>' +
+      opts('Video Downloader Pro', mine) + opts('Otras carpetas', rest);
+    $('#libMine').innerHTML = mine.map((f) =>
+      '<button type="button" class="tile" data-key="' + esc(f.key) + '">' + icon('folder') +
+      '<span class="tile-b"><span class="tile-t">' + esc(f.name) + '</span>' +
+      '<span class="tile-s">' + plural(f.n, lib.kind) + '</span></span></button>').join('');
     applyLibFilter();
+  }
+
+  function openFolder(key) {
+    lib.folder = key;
+    applyLibFilter();
+    $('#s-lib .scroll').scrollTop = 0;
   }
 
   function applyLibFilter() {
     const q = lib.q.trim().toLowerCase();
+    $('#folderSel').value = lib.folder;
+    $('#folderLabel').textContent = lib.folder ? lib.folders.get(lib.folder).name : 'Todas';
+    $('#libMineBox').hidden = !!(lib.folder || q) || !$('#libMine').firstChild;
     lib.view = lib.all[lib.kind].filter((x) =>
-      (!lib.folder || x.folder === lib.folder) &&
+      (!lib.folder || folderKey(x) === lib.folder) &&
       (!q || (x.title + ' ' + x.name + ' ' + (x.artist || '')).toLowerCase().includes(q))
     );
+    // La carpeta de una lista se ve en el orden de la lista, no por fecha.
+    const numbered = lib.view.filter((x) => /^\d{2,} - /.test(x.name)).length;
+    if (lib.folder && numbered > lib.view.length / 2) {
+      lib.view.sort((x, y) => x.name.localeCompare(y.name, 'es', { numeric: true }));
+    }
     renderLib(false);
   }
 
@@ -864,13 +1528,13 @@
         '<span class="m-th"><img data-uri="' + esc(x.uri) + '" alt="">' +
         '<span class="m-dur">' + fmtDur(x.duration) + '</span></span>' +
         '<div class="m-body"><span class="m-t">' + esc(x.title) + '</span>' +
-        '<span class="m-s">' + esc([x.folder, fmtSize(x.size)].filter(Boolean).join(' · ')) + '</span></div></li>';
+        '<span class="m-s">' + esc([folderName(x), fmtSize(x.size)].filter(Boolean).join(' · ')) + '</span></div></li>';
     }
     const artist = cleanArtist(x.artist);
     return '<li class="m" data-i="' + i + '" role="button" tabindex="0">' +
       '<span class="m-ic">' + icon('music') + '</span>' +
       '<div class="m-body"><span class="m-t">' + esc(x.title) + '</span>' +
-      '<span class="m-s">' + esc([artist, x.folder, fmtDur(x.duration)].filter(Boolean).join(' · ')) + '</span></div></li>';
+      '<span class="m-s">' + esc([artist, folderName(x), fmtDur(x.duration)].filter(Boolean).join(' · ')) + '</span></div></li>';
   }
 
   function renderLib(more) {
@@ -960,10 +1624,10 @@
     lib.folder = '';
     refreshLib();
   }));
-  $('#folderSel').addEventListener('change', (e) => {
-    lib.folder = e.target.value;
-    $('#folderLabel').textContent = lib.folder || 'Todas';
-    applyLibFilter();
+  $('#folderSel').addEventListener('change', (e) => openFolder(e.target.value));
+  $('#libMine').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-key]');
+    if (b) openFolder(b.dataset.key);
   });
   let searchTimer = null;
   $('#libSearch').addEventListener('input', (e) => {
@@ -974,7 +1638,7 @@
   // -------------------------------------------------------------- arranque
   applyTheme();
   applyFormat();
-  restoreLibrary();
+  restoreQueue();
   renderHistory();
   renderEngine();
   renderQueue();

@@ -34,6 +34,7 @@ class BrowserActivity : AppCompatActivity() {
 
     private lateinit var web: WebView
     private lateinit var fab: TextView
+    private lateinit var listFab: TextView
     private lateinit var doneBtn: TextView
     private lateinit var fullContainer: FrameLayout
 
@@ -54,6 +55,7 @@ class BrowserActivity : AppCompatActivity() {
     private lateinit var site: Site
 
     private var currentLink: String? = null
+    private var currentList: String? = null
     private var lastUrl: String? = null
     private var picker: FormatPicker? = null
     private var fromShare = false
@@ -66,6 +68,7 @@ class BrowserActivity : AppCompatActivity() {
     private var accent = 0
     private var onAccent = 0
     private var mutedBg = 0
+    private var listBg = 0
 
     private fun dp(v: Int): Int =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
@@ -83,6 +86,7 @@ class BrowserActivity : AppCompatActivity() {
         accent = if (dark) Color.parseColor("#7C9BFF") else Color.parseColor("#2B54F0")
         onAccent = if (dark) Color.parseColor("#0A1030") else Color.WHITE
         mutedBg = if (dark) Color.parseColor("#2A3140") else Color.parseColor("#DDE2EA")
+        listBg = if (dark) Color.parseColor("#212835") else Color.WHITE
 
         window.statusBarColor = bg
         WindowInsetsControllerCompat(window, window.decorView).isAppearanceLightStatusBars = !dark
@@ -134,21 +138,21 @@ class BrowserActivity : AppCompatActivity() {
         web = WebView(this)
         body.addView(web, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
-        fab = TextView(this).apply {
-            setTextColor(onAccent)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-            gravity = Gravity.CENTER_VERTICAL
-            compoundDrawablePadding = dp(10)
-            setPadding(dp(20), dp(15), dp(24), dp(15))
-            elevation = dp(8).toFloat()
-            visibility = View.GONE
-            setOnClickListener { addCurrent() }
+        fab = floatingButton { addCurrent() }
+        listFab = floatingButton { addList() }
+        val fabs = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.END
+            clipToPadding = false
+            clipChildren = false
         }
-        val fabLp = FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        val wrap = ViewGroup.LayoutParams.WRAP_CONTENT
+        fabs.addView(listFab, LinearLayout.LayoutParams(wrap, wrap).apply { bottomMargin = dp(12) })
+        fabs.addView(fab, LinearLayout.LayoutParams(wrap, wrap))
+        val fabLp = FrameLayout.LayoutParams(wrap, wrap)
         fabLp.gravity = Gravity.BOTTOM or Gravity.END
         fabLp.setMargins(dp(16), dp(16), dp(16), dp(28))
-        body.addView(fab, fabLp)
+        body.addView(fabs, fabLp)
 
         column.addView(body, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         rootFrame.addView(column, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
@@ -182,6 +186,18 @@ class BrowserActivity : AppCompatActivity() {
         super.onSaveInstanceState(outState)
         outState.putString("url", web.url)
     }
+
+    private fun floatingButton(onClick: () -> Unit): TextView =
+        TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            gravity = Gravity.CENTER_VERTICAL
+            compoundDrawablePadding = dp(10)
+            setPadding(dp(20), dp(15), dp(24), dp(15))
+            elevation = dp(8).toFloat()
+            visibility = View.GONE
+            setOnClickListener { onClick() }
+        }
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun setupWebView() {
@@ -313,11 +329,26 @@ class BrowserActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * Enlace de la lista a la que pertenece la página abierta, o null. No cuentan los mixes (RD…),
+     * que no tienen fin, ni «Ver más tarde» y «Me gusta» (WL, LL), que son privadas.
+     */
+    private fun listLink(raw: String?): String? {
+        if (site.id != "youtube" || raw.isNullOrBlank()) return null
+        val u = try { Uri.parse(raw) } catch (e: Exception) { return null }
+        if (!hostMatches((u.host ?: return null).lowercase())) return null
+        val id = u.getQueryParameter("list")
+        if (id.isNullOrBlank() || id == "WL" || id == "LL") return null
+        if (id.startsWith("RD") && !id.startsWith("RDCLAK")) return null
+        return "https://www.youtube.com/playlist?list=$id"
+    }
+
     private fun onUrl(url: String?) {
         if (url == lastUrl) return
         lastUrl = url
         fromShare = false
         currentLink = videoLink(url)
+        currentList = listLink(url)
         runOnUiThread { renderFab() }
     }
 
@@ -333,6 +364,13 @@ class BrowserActivity : AppCompatActivity() {
             return
         }
         if (site.feed) resolveFromPage()
+    }
+
+    /** Regresa a la app, que lee la lista y deja elegir qué videos bajar. */
+    private fun addList() {
+        val link = currentList ?: return
+        SharedStore.pending.add(org.json.JSONObject().put("url", link).put("list", true).toString())
+        finish()
     }
 
     /** Muestra el menú para elegir video/MP3 y calidad antes de agregar el enlace. */
@@ -417,29 +455,41 @@ class BrowserActivity : AppCompatActivity() {
 
     private fun renderFab() {
         val link = currentLink
-        if (link == null && !site.feed) {
-            fab.visibility = View.GONE
+        val already = link != null && added.contains(link)
+        paintFab(
+            listFab, currentList != null, "Descargar lista", R.drawable.ic_vdp_download,
+            // Junto al botón del video, el de la lista queda en segundo plano.
+            if (link == null) onAccent else accent, if (link == null) accent else listBg
+        )
+        paintFab(
+            fab, link != null || site.feed,
+            if (already) "Agregado" else "Descargar",
+            if (already) R.drawable.ic_vdp_check else R.drawable.ic_vdp_download,
+            if (already) ink else onAccent, if (already) mutedBg else accent
+        )
+        fab.isEnabled = !already
+    }
+
+    private fun paintFab(v: TextView, show: Boolean, label: String, iconRes: Int, fg: Int, fill: Int) {
+        if (!show) {
+            v.visibility = View.GONE
             return
         }
-        val already = link != null && added.contains(link)
-        fab.text = if (already) "Agregado" else "Descargar"
-        fab.setTextColor(if (already) ink else onAccent)
-
-        val icon = resources.getDrawable(if (already) R.drawable.ic_vdp_check else R.drawable.ic_vdp_download, theme).mutate()
-        icon.setTint(if (already) ink else onAccent)
+        v.text = label
+        v.setTextColor(fg)
+        val icon = resources.getDrawable(iconRes, theme).mutate()
+        icon.setTint(fg)
         icon.setBounds(0, 0, dp(22), dp(22))
-        fab.setCompoundDrawables(icon, null, null, null)
-
-        fab.background = GradientDrawable().apply {
+        v.setCompoundDrawables(icon, null, null, null)
+        v.background = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = dp(32).toFloat()
-            setColor(if (already) mutedBg else accent)
+            setColor(fill)
         }
-        fab.isEnabled = !already
-        if (fab.visibility != View.VISIBLE) {
-            fab.alpha = 0f
-            fab.visibility = View.VISIBLE
-            fab.animate().alpha(1f).setDuration(160).start()
+        if (v.visibility != View.VISIBLE) {
+            v.alpha = 0f
+            v.visibility = View.VISIBLE
+            v.animate().alpha(1f).setDuration(160).start()
         }
     }
 

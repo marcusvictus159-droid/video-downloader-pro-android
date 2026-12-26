@@ -65,6 +65,8 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: apk-${{ github.run_number }}
-          name: Video Downloader Pro #${{ github.run_number }}
+          name: "Video Downloader Pro #${{ github.run_number }}"
           files: VideoDownloaderPro.apk
-          make_latest: true
+          target_commitish: ${{ github.sha }}
+          prerelease: ${{ github.ref_name != 'main' && github.ref_name != 'master' }}
+          make_latest: ${{ github.ref_name == 'main' || github.ref_name == 'master' }}
